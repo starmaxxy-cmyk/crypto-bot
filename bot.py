@@ -25,6 +25,7 @@ USERS_FILE = "allowed_users.json"
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 CURRENCIES = ["GBP", "KZT", "UAH", "USD", "EUR", "THB", "GEL"]
+MAX_SAFE_MSG_LEN = 3400
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,8 +48,11 @@ def load_allowed_users() -> set[int]:
 
 
 def save_allowed_users(users: set[int]) -> None:
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(users), f)
+    try:
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(users), f)
+    except Exception as e:
+        logging.warning("Не вдалося зберегти %s: %s", USERS_FILE, e)
 
 
 ALLOWED_USERS = load_allowed_users()
@@ -399,8 +403,9 @@ def build_check_link(receipt_code: str, full_text: str) -> tuple[str, str]:
 
 @dp.message(Command("id"))
 async def cmd_get_id(message: types.Message):
+    user_id = message.from_user.id if message.from_user else 0
     sent = await message.answer(
-        f"Ваш Telegram ID: <code>{message.from_user.id}</code>",
+        f"Ваш Telegram ID: <code>{user_id}</code>",
         parse_mode="HTML",
     )
     track_msg(sent.chat.id, sent.message_id)
@@ -408,7 +413,7 @@ async def cmd_get_id(message: types.Message):
 
 @dp.message(Command("add"))
 async def cmd_add_user(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
@@ -427,7 +432,7 @@ async def cmd_add_user(message: types.Message):
 
 @dp.message(Command("del"))
 async def cmd_del_user(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
@@ -454,7 +459,7 @@ async def cmd_del_user(message: types.Message):
 
 @dp.message(Command("users"))
 async def cmd_list_users(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
     users_str = "\n".join(
         f"• <code>{uid}</code> {'👑 (Admin)' if uid == ADMIN_ID else ''}"
@@ -626,6 +631,32 @@ async def catch_orders_quietly(message: types.Message):
         add_order_if_new(entry)
 
 
+def build_report_message(
+    today_str: str,
+    label: str,
+    total_count: int,
+    rows: list[tuple[str, str]],
+    part_idx: int,
+    total_parts: int,
+) -> str:
+    part_suffix = f" [частина {part_idx}/{total_parts}]" if total_parts > 1 else ""
+    header = (
+        f"Оброблено заявок за сьогодні ({today_str}) [{label}]{part_suffix}: "
+        f"{total_count}. Заповніть таблицю до 00:00, бо дані будуть очищені.\n\n"
+    )
+    lines_block = "📋 1. Стовпчик «Операція»:\n\n```text\n"
+    for row_line, _ in rows:
+        lines_block += f"{row_line}\n"
+    lines_block += "```"
+
+    amounts_block = "💵 2. Стовпчик «Сума заявки»:\n\n```text\n"
+    for _, row_amount in rows:
+        amounts_block += f"{row_amount}\n"
+    amounts_block += "```"
+
+    return f"{header}{lines_block}\n\n{amounts_block}"
+
+
 async def send_filtered_report(target_message: types.Message, tag: str | None):
     orders = get_today_orders()
     today_str = daily_orders_state["date"]
@@ -642,27 +673,64 @@ async def send_filtered_report(target_message: types.Message, tag: str | None):
         track_msg(sent.chat.id, sent.message_id)
         return
 
-    lines_block = "📋 1. Стовпчик «Операція»:\n\n```text\n"
+    chunks: list[list[tuple[str, str]]] = []
+    current_chunk: list[tuple[str, str]] = []
+
     for item in filtered:
-        lines_block += f"{item['line']}\n"
-    lines_block += "```"
+        candidate = current_chunk + [(str(item.get("line", "")), str(item.get("amount", "")))]
+        preview = build_report_message(
+            today_str=today_str,
+            label=label,
+            total_count=len(filtered),
+            rows=candidate,
+            part_idx=1,
+            total_parts=99,
+        )
+        if current_chunk and len(preview) > MAX_SAFE_MSG_LEN:
+            chunks.append(current_chunk)
+            current_chunk = [(str(item.get("line", "")), str(item.get("amount", "")))]
+        else:
+            current_chunk = candidate
 
-    amounts_block = "💵 2. Стовпчик «Сума заявки»:\n\n```text\n"
-    for item in filtered:
-        amounts_block += f"{item['amount']}\n"
-    amounts_block += "```"
+    if current_chunk:
+        chunks.append(current_chunk)
 
-    header = (
-        f"Оброблено заявок за сьогодні ({today_str}) [{label}]: {len(filtered)}. "
-        f"Заповніть таблицю до 00:00, бо дані будуть очищені.\n\n"
-    )
+    total_parts = len(chunks)
 
-    sent = await target_message.answer(
-        f"{header}{lines_block}\n\n{amounts_block}",
-        parse_mode="Markdown",
-        reply_markup=markup,
-    )
-    track_msg(sent.chat.id, sent.message_id)
+    idx = 0
+    while idx < len(chunks):
+        chunk = chunks[idx]
+        part_num = idx + 1
+        total_parts = len(chunks)
+        full_text = build_report_message(
+            today_str=today_str,
+            label=label,
+            total_count=len(filtered),
+            rows=chunk,
+            part_idx=part_num,
+            total_parts=total_parts,
+        )
+        if len(full_text) > 3950 and len(chunk) > 1:
+            mid = len(chunk) // 2
+            chunks[idx : idx + 1] = [chunk[:mid], chunk[mid:]]
+            continue
+
+        reply_kb = markup if part_num == len(chunks) else None
+        try:
+            sent = await target_message.answer(
+                full_text,
+                parse_mode="Markdown",
+                reply_markup=reply_kb,
+            )
+            track_msg(sent.chat.id, sent.message_id)
+        except Exception as e:
+            logging.error("Помилка відправки частини %s/%s: %s", part_num, len(chunks), e)
+            sent = await target_message.answer(
+                f"⚠️ Не вдалося надіслати частину {part_num}/{len(chunks)}: {e}",
+                reply_markup=reply_kb,
+            )
+            track_msg(sent.chat.id, sent.message_id)
+        idx += 1
 
 
 @dp.message(Command("export"))
